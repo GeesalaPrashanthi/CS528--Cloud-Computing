@@ -1,0 +1,80 @@
+#!/bin/bash
+set -euo pipefail
+export DEBIAN_FRONTEND=noninteractive
+apt-get -o Acquire::Retries=5 update
+apt-get -o Acquire::Retries=5 install -y python3-venv curl ca-certificates
+install -d /opt/hw10
+cd /opt/hw10
+printf '%s' '${requirements}' | base64 -d > requirements.txt
+python3 -m venv venv
+venv/bin/pip install --disable-pip-version-check -r requirements.txt
+id hw10 >/dev/null 2>&1 || useradd --system --no-create-home hw10
+
+if [ '${role}' = web ]; then
+  printf '%s' '${server_code}' | base64 -d > server.py
+  printf '%s' '${schema}' | base64 -d > schema.sql
+  curl --fail --silent --show-error --retry 5 -o sql-proxy.tmp \
+    https://storage.googleapis.com/cloud-sql-connectors/cloud-sql-proxy/v2.14.1/cloud-sql-proxy.linux.amd64
+  echo 'e48115261929445f468ae7ae86be199781bafda56837c9f33644892df8d46997  sql-proxy.tmp' | sha256sum -c
+  install -m 0755 sql-proxy.tmp /opt/hw10/sql-proxy
+  rm sql-proxy.tmp
+  cat >/etc/systemd/system/hw10-sql-proxy.service <<'UNIT'
+[Unit]
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=hw10
+ExecStart=/opt/hw10/sql-proxy --address 127.0.0.1 --port 3306 ${sql}
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+  cat >/etc/systemd/system/hw10-web.service <<'UNIT'
+[Unit]
+After=hw10-sql-proxy.service
+Wants=hw10-sql-proxy.service
+StartLimitIntervalSec=0
+
+[Service]
+User=hw10
+WorkingDirectory=/opt/hw10
+Environment=PROJECT_ID=${project}
+Environment=ZONE=${zone}
+Environment=BUCKET=${bucket}
+Environment=TOPIC=${topic}
+Environment=DB_NAME=${db_name}
+Environment=DB_USER=${db_user}
+Environment=DB_SECRET=${db_secret}
+ExecStart=/opt/hw10/venv/bin/python /opt/hw10/server.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+  systemctl daemon-reload
+  systemctl enable --now hw10-sql-proxy hw10-web
+else
+  printf '%s' '${listener_code}' | base64 -d > listener.py
+  cat >/etc/systemd/system/hw10-listener.service <<'UNIT'
+[Unit]
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+User=hw10
+Environment=SUBSCRIPTION=${subscription}
+ExecStart=/opt/hw10/venv/bin/python /opt/hw10/listener.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+  systemctl daemon-reload
+  systemctl enable --now hw10-listener
+fi
